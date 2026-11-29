@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 import json
 import logging
+import re
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -25,6 +28,42 @@ _LOGGER = logging.getLogger(__name__)
 WET_FEEDER_IDENTIFIERS = {"PLAF109"}
 WET_FEEDER_NAMES = {"POLAR WET FOOD FEEDER"}
 DRY_FEEDER_IDENTIFIERS = {"PLAF103", "PLAF107", "PLAF108", "PLAF203", "PLAF205", "PLAF301"}
+
+_DATETIME_OR_HHMM_RE = re.compile(r"(?:(\d{4}-\d{2}-\d{2})[T\s]+)?(\d{1,2}):(\d{2})")
+
+
+def _extract_hhmm_and_date(raw_val: Any, fallback_hhmm: str) -> tuple[str, str | None]:
+    """Extract `('HH:MM', 'YYYY-MM-DD' | None)` from PetLibro time strings.
+
+    Handles both `'2026-11-29 16:30'` (live PLAF109 `wetListV3` format) and `'08:00'` (`HH:MM`).
+    """
+    if raw_val is not None:
+        text = str(raw_val).strip()
+        m = _DATETIME_OR_HHMM_RE.search(text)
+        if m:
+            date_part = m.group(1)
+            hh = int(m.group(2))
+            mm = int(m.group(3))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return f"{hh:02d}:{mm:02d}", date_part
+    return fallback_hhmm, None
+
+
+def _weekday_from_ymd(ymd: str | None) -> str | None:
+    if not ymd:
+        return None
+    try:
+        dt = datetime.strptime(ymd[:10], "%Y-%m-%d").date()
+        return DAYS_BY_WEEKDAY[dt.weekday()]
+    except ValueError:
+        return None
+
+
+def _duration_minutes(start_hhmm: str, end_hhmm: str) -> int:
+    sh, sm = (int(x) for x in start_hhmm.split(":"))
+    eh, em = (int(x) for x in end_hhmm.split(":"))
+    diff = (eh * 60 + em) - (sh * 60 + sm)
+    return diff if diff > 0 else diff + 24 * 60
 
 
 class PetLibroNewAdapter(ProviderAdapter):
@@ -199,13 +238,14 @@ class PetLibroNewAdapter(ProviderAdapter):
             manual_feed_id = wet_plan.get("manualFeedId")
             plan_items = wet_plan.get("plan") if isinstance(wet_plan.get("plan"), list) else []
             template_name = wet_plan.get("templateName") or connection_meta.get("template_name") or "My Schedule"
+            all_cancelled = bool(wet_plan.get("allCancelState", False))
 
             updated_conn = dict(connection_meta)
             updated_conn["template_name"] = template_name
 
             state = {
                 "online": online,
-                "plate_position": int(real_info.get("platePosition") or 1),
+                "plate_position": int(real_info.get("platePosition") or wet_plan.get("platePosition") or 1),
                 "temperature_c": temp_c,
                 "temperature_f": temp_f,
                 "door_blocked": bool(real_info.get("barnDoorError", False)),
@@ -219,7 +259,7 @@ class PetLibroNewAdapter(ProviderAdapter):
                 "manual_feed_id": manual_feed_id,
                 "manual_feed_active": manual_feed_id is not None,
                 "template_name": template_name,
-                "feeding_plan_active": bool(template_name and plan_items),
+                "feeding_plan_active": bool(plan_items and not all_cancelled),
                 "schedule_slot_count": len(plan_items),
                 "next_feeding_day": merged.get("nextFeedingDay"),
                 "next_feeding_time": merged.get("nextFeedingTime"),
@@ -283,26 +323,38 @@ class PetLibroNewAdapter(ProviderAdapter):
             updated_conn["template_name"] = template_name
             plan_list = wet_plan.get("plan") if isinstance(wet_plan.get("plan"), list) else []
 
+            plate_dates: dict[str, str] = dict(updated_conn.get("wet_plate_dates") or {})
             slots: list[NormalizedScheduleSlot] = []
             for item in plan_list:
                 if not isinstance(item, dict):
                     continue
                 plate_num = int(item.get("plate") or 1)
-                start_t = str(item.get("executionStartTime") or "08:00")[:5]
-                end_t = str(item.get("executionEndTime") or "08:30")[:5]
+                start_t, start_date = _extract_hhmm_and_date(
+                    item.get("executionStartTime") or item.get("executionTime"),
+                    "08:00",
+                )
+                end_t, _ = _extract_hhmm_and_date(item.get("executionEndTime"), "08:30")
+                exec_day = str(item.get("executionDay") or start_date or "").strip()
+                if exec_day:
+                    plate_dates[str(plate_num)] = exec_day[:10]
+
+                wday = _weekday_from_ymd(exec_day)
+                days = [wday] if wday else list(DAYS_BY_WEEKDAY)
                 item_id = item.get("id")
+                is_cancelled = bool(item.get("cancelState", False))
                 slots.append(
                     NormalizedScheduleSlot(
                         external_slot_id=str(item_id) if item_id is not None else None,
                         label=str(item.get("label") or f"Plate {plate_num}"),
-                        enabled=True,
+                        enabled=not is_cancelled,
                         start_time=start_t,
                         end_time=end_t,
-                        days=list(DAYS_BY_WEEKDAY),
+                        days=days,
                         portions=None,
                         plate=plate_num,
                     )
                 )
+            updated_conn["wet_plate_dates"] = plate_dates
             return slots, updated_conn, self._extract_session(client, session_data)
 
         # Dry feeder fallback on PetLibro New
@@ -361,9 +413,31 @@ class PetLibroNewAdapter(ProviderAdapter):
             updated_conn["template_name"] = template_name
 
             existing_by_plate: dict[int, Any] = {}
+            existing_date_by_plate: dict[int, str] = {}
+            use_dated_format = bool(
+                current_wet.get("groupId")
+                or current_wet.get("baseTime")
+                or updated_conn.get("wet_plate_dates")
+            )
             for existing_item in current_wet.get("plan") or []:
                 if isinstance(existing_item, dict) and existing_item.get("plate") is not None:
-                    existing_by_plate[int(existing_item["plate"])] = existing_item.get("id")
+                    p_num = int(existing_item["plate"])
+                    existing_by_plate[p_num] = existing_item.get("id")
+                    _, parsed_dt = _extract_hhmm_and_date(
+                        existing_item.get("executionStartTime"),
+                        "08:00",
+                    )
+                    e_day = str(existing_item.get("executionDay") or parsed_dt or "").strip()
+                    if e_day:
+                        existing_date_by_plate[p_num] = e_day[:10]
+                        use_dated_format = True
+
+            try:
+                tz = ZoneInfo(timezone or "UTC")
+            except ZoneInfoNotFoundError:
+                tz = ZoneInfo("UTC")
+            today_local = datetime.now(tz).date()
+            saved_plate_dates: dict[str, str] = dict(updated_conn.get("wet_plate_dates") or {})
 
             # Polar only stores active plate openings in `wetFeedingPlan/reposition`.
             # Disabled slots stay persisted in SQLite so the user can toggle them back on later.
@@ -371,7 +445,8 @@ class PetLibroNewAdapter(ProviderAdapter):
             enabled_slots.sort(key=lambda s: (s.plate or 1, s.start_time))
 
             reposition_plan: list[dict[str, Any]] = []
-            for s in enabled_slots:
+            used_date_times: set[tuple[str, str]] = set()
+            for idx, s in enumerate(enabled_slots):
                 plate_num = int(s.plate or 1)
                 slot_id: int | None = None
                 if s.external_slot_id and s.external_slot_id.isdigit():
@@ -379,15 +454,53 @@ class PetLibroNewAdapter(ProviderAdapter):
                 elif plate_num in existing_by_plate and existing_by_plate[plate_num] is not None:
                     slot_id = int(existing_by_plate[plate_num])
 
+                start_hhmm, _ = _extract_hhmm_and_date(s.start_time, "08:00")
+                end_hhmm, _ = _extract_hhmm_and_date(s.end_time, "08:30")
+                duration_mins = _duration_minutes(start_hhmm, end_hhmm)
+
+                if use_dated_format:
+                    target_days = {d.lower() for d in (s.days or DAYS_BY_WEEKDAY)}
+                    chosen_ymd = existing_date_by_plate.get(plate_num) or saved_plate_dates.get(str(plate_num))
+                    # Verify chosen_ymd matches requested weekday(s) and doesn't collide
+                    if (
+                        not chosen_ymd
+                        or (_weekday_from_ymd(chosen_ymd) not in target_days)
+                        or ((chosen_ymd, start_hhmm) in used_date_times)
+                    ):
+                        chosen_ymd = None
+                        for offset in range(14):
+                            cand = today_local + timedelta(days=offset)
+                            cand_ymd = cand.strftime("%Y-%m-%d")
+                            if (
+                                DAYS_BY_WEEKDAY[cand.weekday()] in target_days
+                                and (cand_ymd, start_hhmm) not in used_date_times
+                            ):
+                                chosen_ymd = cand_ymd
+                                break
+                        if not chosen_ymd:
+                            chosen_ymd = (today_local + timedelta(days=idx)).strftime("%Y-%m-%d")
+
+                    used_date_times.add((chosen_ymd, start_hhmm))
+                    saved_plate_dates[str(plate_num)] = chosen_ymd
+                    start_dt = datetime.strptime(f"{chosen_ymd} {start_hhmm}", "%Y-%m-%d %H:%M")
+                    end_dt = start_dt + timedelta(minutes=duration_mins)
+                    exec_start_wire = start_dt.strftime("%Y-%m-%d %H:%M")
+                    exec_end_wire = end_dt.strftime("%Y-%m-%d %H:%M")
+                else:
+                    exec_start_wire = start_hhmm
+                    exec_end_wire = end_hhmm
+
                 item_payload: dict[str, Any] = {
                     "id": slot_id,
                     "plate": plate_num,
-                    "label": s.label or f"Plate {plate_num}",
-                    "executionStartTime": s.start_time,
-                    "executionEndTime": s.end_time or "08:30",
+                    "label": s.label if s.label is not None else f"Plate {plate_num}",
+                    "executionStartTime": exec_start_wire,
+                    "executionEndTime": exec_end_wire,
+                    "feedingDuration": duration_mins,
                 }
                 reposition_plan.append(item_payload)
 
+            updated_conn["wet_plate_dates"] = saved_plate_dates
             await client.set_reposition_schedule(external_id, reposition_plan, template_name)
 
             # Re-fetch wetListV3 to capture server-assigned IDs per plate
@@ -399,14 +512,16 @@ class PetLibroNewAdapter(ProviderAdapter):
 
             synced_slots: list[NormalizedScheduleSlot] = []
             for s in slots:
+                start_hhmm, _ = _extract_hhmm_and_date(s.start_time, "08:00")
+                end_hhmm, _ = _extract_hhmm_and_date(s.end_time, "08:30")
                 ext_id = refreshed_by_plate.get(int(s.plate or 1), s.external_slot_id) if s.enabled else s.external_slot_id
                 synced_slots.append(
                     NormalizedScheduleSlot(
                         external_slot_id=ext_id,
                         label=s.label,
                         enabled=s.enabled,
-                        start_time=s.start_time,
-                        end_time=s.end_time,
+                        start_time=start_hhmm,
+                        end_time=end_hhmm,
                         days=list(s.days or DAYS_BY_WEEKDAY),
                         portions=None,
                         plate=s.plate,
@@ -499,6 +614,9 @@ class PetLibroNewAdapter(ProviderAdapter):
         if manual_feed_id is None:
             wet_plan = await client.device_wet_feeding_plan(external_id)
             manual_feed_id = wet_plan.get("manualFeedId")
+        if manual_feed_id is None and last_state.get("manual_feed_active"):
+            # Polar firmware uses sentinel feedId 666666666 for active manual lid openings
+            manual_feed_id = 666666666
         if manual_feed_id is None:
             raise ProviderError("No active manual feed lid opening found to stop.")
         await client.set_stop_feed_now(external_id, int(manual_feed_id))

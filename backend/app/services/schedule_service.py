@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
+import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
@@ -21,6 +22,21 @@ from ..schemas import (
     TimelineOccurrence,
 )
 from ..security import SecretVault, vault as default_vault
+
+
+_SAFE_HHMM_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[T\s]+)?(\d{1,2}):(\d{2})")
+
+
+def _try_parse_hhmm(val: str | None) -> tuple[int, int] | None:
+    if not val:
+        return None
+    m = _SAFE_HHMM_RE.search(val.strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh, mm
+    return None
 
 
 def _parse_hhmm(val: str, field_name: str = "time") -> tuple[int, int]:
@@ -138,6 +154,8 @@ class ScheduleService:
                 detail="Wet food feeder schedules require `plate` 1, 2, or 3.",
             )
 
+        norm_wet_days = _canonical_days(days) or list(DAYS_BY_WEEKDAY)
+
         if enabled:
             for peer in peer_entries:
                 if not peer.enabled:
@@ -147,19 +165,24 @@ class ScheduleService:
                         status_code=422,
                         detail=f"Plate {plate} already has an enabled schedule on {device.name}.",
                     )
-                if peer.end_time:
-                    p_start = _minutes_since_midnight(peer.start_time)
-                    p_end = _minutes_since_midnight(peer.end_time)
-                    if start_mins < p_end and p_start < end_mins:
-                        raise HTTPException(
-                            status_code=422,
-                            detail=(
-                                f"Wet food window {start_time}-{end_time} overlaps with "
-                                f"Plate {peer.plate} ({peer.start_time}-{peer.end_time}) on {device.name}."
-                            ),
-                        )
+                peer_days = set(peer.get_days() or DAYS_BY_WEEKDAY)
+                days_intersect = bool(set(norm_wet_days) & peer_days)
+                if days_intersect and peer.end_time:
+                    p_start_parsed = _try_parse_hhmm(peer.start_time)
+                    p_end_parsed = _try_parse_hhmm(peer.end_time)
+                    if p_start_parsed and p_end_parsed:
+                        p_start = p_start_parsed[0] * 60 + p_start_parsed[1]
+                        p_end = p_end_parsed[0] * 60 + p_end_parsed[1]
+                        if start_mins < p_end and p_start < end_mins:
+                            raise HTTPException(
+                                status_code=422,
+                                detail=(
+                                    f"Wet food window {start_time}-{end_time} overlaps with "
+                                    f"Plate {peer.plate} ({peer.start_time}-{peer.end_time}) on {device.name}."
+                                ),
+                            )
 
-        return start_time, end_time, list(DAYS_BY_WEEKDAY), None, int(plate)
+        return start_time, end_time, norm_wet_days, None, int(plate)
 
     async def push_device_schedules(
         self,
@@ -503,12 +526,17 @@ class ScheduleService:
                 if weekday_name not in active_days:
                     continue
 
-                sh, sm = (int(x) for x in entry.start_time.split(":"))
+                parsed_start = _try_parse_hhmm(entry.start_time)
+                if parsed_start is None:
+                    continue
+                sh, sm = parsed_start
                 sched_dt = datetime.combine(candidate_date, time(sh, sm), tzinfo=tz)
                 end_dt: datetime | None = None
                 if entry.end_time:
-                    eh, em = (int(x) for x in entry.end_time.split(":"))
-                    end_dt = datetime.combine(candidate_date, time(eh, em), tzinfo=tz)
+                    parsed_end = _try_parse_hhmm(entry.end_time)
+                    if parsed_end is not None:
+                        eh, em = parsed_end
+                        end_dt = datetime.combine(candidate_date, time(eh, em), tzinfo=tz)
 
                 # Include if still upcoming (or currently inside an active wet-food window!)
                 cutoff = end_dt if end_dt is not None else sched_dt

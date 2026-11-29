@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 
@@ -62,13 +63,60 @@ class ScheduleSlot:
         return bytes([mask, self.hour, self.minute, self.portions, 1 if self.enabled else 0])
 
 
-def decode(hex_str: str | None) -> list[ScheduleSlot]:
-    """Decode DP 231 hex string into a list of `ScheduleSlot` records."""
-    if not hex_str:
-        return []
+def _is_valid_slot_bytes(raw: bytes) -> bool:
+    if not raw or len(raw) % 5 != 0:
+        return False
+    for i in range(0, len(raw), 5):
+        mask, hour, minute, portions, enabled = raw[i : i + 5]
+        if mask == 0 or mask > ALL_DAYS_MASK:
+            return False
+        if hour >= 24 or minute >= 60:
+            return False
+        if not (1 <= portions <= 50):
+            return False
+        if enabled not in (0, 1):
+            return False
+    return True
+
+
+def _decode_raw_bytes(encoded_str: str) -> bytes:
+    """Decode either DP 231 hex string (PLAF203) or DP 1 base64 raw bytes (PLAF103)."""
+    s = encoded_str.strip()
+    if not s:
+        return b""
+
+    # Try hex first when length is a multiple of 5 bytes (10 hex chars) or partial hex
+    hex_bytes: bytes | None = None
+    if all(ch in "0123456789abcdefABCDEF" for ch in s) and len(s) % 2 == 0:
+        try:
+            hex_bytes = bytes.fromhex(s)
+        except ValueError:
+            hex_bytes = None
+
+    if hex_bytes is not None and (_is_valid_slot_bytes(hex_bytes) or len(s) % 10 == 0):
+        # Double-check ambiguous lengths (like 20 chars) against base64 if hex slots look invalid
+        if _is_valid_slot_bytes(hex_bytes):
+            return hex_bytes
+
     try:
-        raw = bytes.fromhex(hex_str)
-    except ValueError:
+        b64_bytes = base64.b64decode(s, validate=True)
+        # Empty meal_plan on PLAF103 is often reported as "AA==" (single 0x00 byte)
+        if b64_bytes == b"\x00":
+            return b""
+        if len(b64_bytes) >= 5:
+            return b64_bytes
+    except Exception:
+        pass
+
+    return hex_bytes if hex_bytes is not None else b""
+
+
+def decode(hex_or_b64_str: str | None) -> list[ScheduleSlot]:
+    """Decode DP 231 hex string or DP 1 base64 string into a list of `ScheduleSlot` records."""
+    if not hex_or_b64_str:
+        return []
+    raw = _decode_raw_bytes(hex_or_b64_str)
+    if not raw:
         return []
 
     order = {d: idx for idx, d in enumerate(DAYS_BY_WEEKDAY)}
@@ -79,6 +127,8 @@ def decode(hex_str: str | None) -> list[ScheduleSlot]:
             break
         mask, hour, minute, portions, enabled = chunk
         days = [d for d, bit in DAY_BITS.items() if mask & bit]
+        if not days:
+            continue
         days.sort(key=lambda d: order.get(d, 99))
         slots.append(
             ScheduleSlot(
@@ -97,6 +147,16 @@ def encode(slots: list[ScheduleSlot]) -> str:
     if len(slots) > MAX_SCHEDULE_SLOTS:
         raise ValueError(f"Cannot exceed {MAX_SCHEDULE_SLOTS} schedule slots on device")
     return b"".join(s.to_bytes() for s in slots).hex()
+
+
+def encode_base64(slots: list[ScheduleSlot]) -> str:
+    """Encode a list of `ScheduleSlot` records into a base64 string for raw DP 1 (PLAF103)."""
+    if len(slots) > MAX_SCHEDULE_SLOTS:
+        raise ValueError(f"Cannot exceed {MAX_SCHEDULE_SLOTS} schedule slots on device")
+    if not slots:
+        return base64.b64encode(b"\x00").decode("ascii")
+    raw = b"".join(s.to_bytes() for s in slots)
+    return base64.b64encode(raw).decode("ascii")
 
 
 def compute_next_feed(

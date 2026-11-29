@@ -381,7 +381,6 @@ class DeviceService:
             )
         adapter = self.registry.get("petlibro_lite")
         conn_meta = device.get_connection_meta()
-        dp_map = PetLibroLiteAdapter.resolve_dp_map(conn_meta)
         try:
             if hasattr(adapter, "get_raw_dps"):
                 raw_dps = await adapter.get_raw_dps(  # type: ignore[attr-defined]
@@ -393,6 +392,7 @@ class DeviceService:
         except ProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+        dp_map = PetLibroLiteAdapter.resolve_dp_map(conn_meta, raw_dps)
         return {
             "device_id": device.id,
             "external_id": device.external_id,

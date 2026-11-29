@@ -356,7 +356,11 @@ export function UnifiedSchedule({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                        <span>{isDry ? formatDays(entry.days) : "Polar Scheduled Window"}</span>
+                        <span>
+                          {isDry
+                            ? formatDays(entry.days)
+                            : `Polar Window • ${formatDays(entry.days)}`}
+                        </span>
                         {entry.sync_state === "synced" ? (
                           <span className="inline-flex items-center gap-1 text-emerald-400">
                             <CheckCircle2 className="h-3 w-3" /> Synced to feeder

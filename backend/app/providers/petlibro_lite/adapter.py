@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any
@@ -27,11 +28,11 @@ from .lan_client import (
     parse_daily_counter,
     parse_feed_event,
 )
-from .schedule_codec import DAYS_BY_WEEKDAY, ScheduleSlot, decode, encode
+from .schedule_codec import DAYS_BY_WEEKDAY, ScheduleSlot, decode, encode, encode_base64
 
 _LOGGER = logging.getLogger(__name__)
 
-# Default Tuya Data Point mapping (configurable per device for PLAF103 verification)
+# Default Tuya Data Point mapping (PLAF203 camera feeder profile)
 DEFAULT_DP_MAP: dict[str, int] = {
     "master_switch": 101,
     "daily_counters": 109,
@@ -42,6 +43,19 @@ DEFAULT_DP_MAP: dict[str, int] = {
     "last_scheduled_feed": 237,
     "food_level": 241,
     "last_manual_feed": 247,
+}
+
+# Standard Tuya Pet Feeder DP profile used by PLAF103 Granary WiFi Feeder (PetLibro Lite)
+PLAF103_DP_MAP: dict[str, int] = {
+    "master_switch": 113,       # indicator LED bool (PLAF103 has no master power bool; 101 is ro power_mode)
+    "daily_counters": 15,       # feed_report
+    "schedules": 1,             # meal_plan (raw base64 5-byte records)
+    "feed_portions": 3,         # manual_feed (1..50)
+    "device_state": 4,          # feed_state ("standby" | "feeding" | "feed_end" | ...)
+    "warning": 14,              # fault bitmap
+    "last_scheduled_feed": 15,
+    "food_level": 108,          # surplus_state ("full" | "lack")
+    "last_manual_feed": 115,    # plan_feed_report
 }
 
 WARNING_LABELS: dict[int, str] = {
@@ -150,9 +164,56 @@ class PetLibroLiteAdapter(ProviderAdapter):
         return client
 
     @staticmethod
-    def resolve_dp_map(connection_meta: dict[str, Any]) -> dict[str, int]:
-        merged = dict(DEFAULT_DP_MAP)
+    def _detect_schema_profile(meta: dict[str, Any]) -> tuple[dict[str, int], str]:
+        """Inspect Tuya cloud `schema` / `dps` to pick PLAF103 (DP 1 base64) vs PLAF203 (DP 231 hex)."""
+        raw_schema = meta.get("schema")
+        if isinstance(raw_schema, str) and raw_schema:
+            try:
+                items = json.loads(raw_schema)
+                if isinstance(items, list):
+                    by_code = {
+                        str(it.get("code")): it
+                        for it in items
+                        if isinstance(it, dict) and it.get("code")
+                    }
+                    if "meal_plan" in by_code and int(by_code["meal_plan"].get("id", 0)) == 1:
+                        dp_map = dict(PLAF103_DP_MAP)
+                        if "manual_feed" in by_code:
+                            dp_map["feed_portions"] = int(by_code["manual_feed"]["id"])
+                        if "feed_state" in by_code:
+                            dp_map["device_state"] = int(by_code["feed_state"]["id"])
+                        if "surplus_state" in by_code:
+                            dp_map["food_level"] = int(by_code["surplus_state"]["id"])
+                        if "fault" in by_code:
+                            dp_map["warning"] = int(by_code["fault"]["id"])
+                        enc = "base64" if by_code["meal_plan"].get("type") == "raw" else "hex"
+                        return dp_map, enc
+            except Exception:
+                pass
+
+        cloud_dps = meta.get("dps") if isinstance(meta.get("dps"), dict) else {}
+        if ("4" in cloud_dps or "108" in cloud_dps or "1" in cloud_dps) and "231" not in cloud_dps:
+            return dict(PLAF103_DP_MAP), "base64"
+
+        return dict(DEFAULT_DP_MAP), "hex"
+
+    @staticmethod
+    def resolve_dp_map(
+        connection_meta: dict[str, Any],
+        raw_dps: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
         custom = connection_meta.get("dp_map")
+        # Auto-upgrade legacy untouched DEFAULT_DP_MAP when live LAN DPs clearly match PLAF103 (DP 4/108)
+        if (
+            raw_dps
+            and ("4" in raw_dps or "108" in raw_dps)
+            and "233" not in raw_dps
+            and "241" not in raw_dps
+            and (not isinstance(custom, dict) or custom == DEFAULT_DP_MAP)
+        ):
+            return dict(PLAF103_DP_MAP)
+
+        merged = dict(DEFAULT_DP_MAP)
         if isinstance(custom, dict):
             for k, v in custom.items():
                 if k in merged and isinstance(v, int) and v > 0:
@@ -283,14 +344,20 @@ class PetLibroLiteAdapter(ProviderAdapter):
 
             name = meta.get("name") or f"Granary Feeder ({dev_id[-6:]})"
             model = self._infer_model(name, meta)
+            detected_dp_map, sched_encoding = self._detect_schema_profile(meta)
+            cloud_dps = meta.get("dps") if isinstance(meta.get("dps"), dict) else {}
+            cached_sched_raw = cloud_dps.get(str(detected_dp_map["schedules"]))
             conn_meta: dict[str, Any] = {
                 "host": ip,
                 "protocol": protocol,
                 "encrypted_local_key": self._vault.encrypt_str(local_key),
                 "product_id": meta.get("productId") or "",
                 "mac": meta.get("mac") or "",
-                "dp_map": dict(DEFAULT_DP_MAP),
+                "dp_map": detected_dp_map,
+                "schedules_encoding": sched_encoding,
             }
+            if isinstance(cached_sched_raw, str):
+                conn_meta["cached_schedules_raw"] = cached_sched_raw
             discovered.append(
                 DiscoveredDevice(
                     external_id=dev_id,
@@ -315,6 +382,9 @@ class PetLibroLiteAdapter(ProviderAdapter):
                     continue
                 name = meta.get("name") or f"Granary Feeder ({dev_id[-6:]})"
                 model = self._infer_model(name, meta)
+                detected_dp_map, sched_encoding = self._detect_schema_profile(meta)
+                cloud_dps = meta.get("dps") if isinstance(meta.get("dps"), dict) else {}
+                cached_sched_raw = cloud_dps.get(str(detected_dp_map["schedules"]))
                 host_ip = clean_ip if len(cloud_devs) == 1 else ""
                 conn_meta = {
                     "host": host_ip,
@@ -322,8 +392,11 @@ class PetLibroLiteAdapter(ProviderAdapter):
                     "encrypted_local_key": self._vault.encrypt_str(local_key),
                     "product_id": meta.get("productId") or "",
                     "mac": meta.get("mac") or "",
-                    "dp_map": dict(DEFAULT_DP_MAP),
+                    "dp_map": detected_dp_map,
+                    "schedules_encoding": sched_encoding,
                 }
+                if isinstance(cached_sched_raw, str):
+                    conn_meta["cached_schedules_raw"] = cached_sched_raw
                 discovered.append(
                     DiscoveredDevice(
                         external_id=dev_id,
@@ -351,6 +424,7 @@ class PetLibroLiteAdapter(ProviderAdapter):
         external_id: str,
         dps: dict[str, Any],
         dp_map: dict[str, int],
+        fallback_schedules_raw: str | None = None,
     ) -> dict[str, Any]:
         master_raw = dps.get(str(dp_map["master_switch"]))
         master_on: bool | None = None
@@ -359,7 +433,7 @@ class PetLibroLiteAdapter(ProviderAdapter):
         elif isinstance(master_raw, str):
             master_on = master_raw.lower() == "true"
 
-        schedules_raw = dps.get(str(dp_map["schedules"]))
+        schedules_raw = dps.get(str(dp_map["schedules"])) or fallback_schedules_raw
         decoded_slots = decode(schedules_raw) if isinstance(schedules_raw, str) else []
 
         warn_raw = dps.get(str(dp_map["warning"]))
@@ -377,10 +451,18 @@ class PetLibroLiteAdapter(ProviderAdapter):
         counters_raw = dps.get(str(dp_map["daily_counters"]))
         portions_today = parse_daily_counter(counters_raw)
 
+        raw_food = str(dps.get(str(dp_map["food_level"])) or "unknown").lower()
+        if raw_food == "lack":
+            raw_food = "low"
+
+        raw_batt = dps.get("11")
+        battery_pct = int(raw_batt) if isinstance(raw_batt, int) else None
+
         return {
             "master_on": master_on,
             "device_state": dps.get(str(dp_map["device_state"])) or "standby",
-            "food_level": dps.get(str(dp_map["food_level"])) or "unknown",
+            "food_level": raw_food,
+            "battery_percentage": battery_pct,
             "warning": warning_label,
             "warning_code": warn_code,
             "portions_today": portions_today,
@@ -404,9 +486,22 @@ class PetLibroLiteAdapter(ProviderAdapter):
     ) -> DeviceStatusSnapshot:
         lan = self._get_lan_client(external_id, connection_meta)
         dps = await lan.status()
-        dp_map = self.resolve_dp_map(connection_meta)
-        parsed = self._parse_dps(external_id, dps, dp_map)
-        return DeviceStatusSnapshot(online=True, state=parsed)
+        dp_map = self.resolve_dp_map(connection_meta, dps)
+        updated_conn = dict(connection_meta)
+        if dp_map == PLAF103_DP_MAP and updated_conn.get("dp_map") != PLAF103_DP_MAP:
+            updated_conn["dp_map"] = dict(PLAF103_DP_MAP)
+            updated_conn["schedules_encoding"] = "base64"
+        parsed = self._parse_dps(
+            external_id,
+            dps,
+            dp_map,
+            fallback_schedules_raw=updated_conn.get("cached_schedules_raw"),
+        )
+        return DeviceStatusSnapshot(
+            online=True,
+            state=parsed,
+            updated_connection_meta=updated_conn,
+        )
 
     async def get_raw_dps(
         self,
@@ -428,11 +523,68 @@ class PetLibroLiteAdapter(ProviderAdapter):
         timezone: str,
         session_data: dict[str, Any],
     ) -> tuple[list[NormalizedScheduleSlot], dict[str, Any], dict[str, Any]]:
-        lan = self._get_lan_client(external_id, connection_meta)
-        dps = await lan.status()
-        dp_map = self.resolve_dp_map(connection_meta)
-        raw_hex = dps.get(str(dp_map["schedules"]))
-        slots = decode(raw_hex) if isinstance(raw_hex, str) else []
+        updated_conn = dict(connection_meta)
+        updated_sess = dict(session_data)
+
+        dps: dict[str, Any] = {}
+        try:
+            lan = self._get_lan_client(external_id, updated_conn)
+            dps = await lan.status()
+        except ProviderError as exc:
+            _LOGGER.warning("LAN status failed during read_schedules for %s (%s); trying cloud DPS.", external_id, exc)
+
+        dp_map = self.resolve_dp_map(updated_conn, dps)
+        if dp_map == PLAF103_DP_MAP and updated_conn.get("dp_map") != PLAF103_DP_MAP:
+            updated_conn["dp_map"] = dict(PLAF103_DP_MAP)
+            updated_conn["schedules_encoding"] = "base64"
+
+        raw_sched = dps.get(str(dp_map["schedules"]))
+
+        # On PLAF103, DP 1 (`meal_plan`, attr=96) is not broadcast in LAN status(),
+        # so fetch the authoritative DP snapshot from Tuya cloud `device_get`.
+        if raw_sched is None and email and password:
+            try:
+                cloud_client, updated_sess = await self._ensure_cloud_session(
+                    email=email,
+                    password=password,
+                    region_or_country=region_or_country or "1",
+                    timezone=timezone,
+                    session_data=updated_sess,
+                )
+                try:
+                    meta = await cloud_client.device_get(external_id)
+                except ProviderAuthError:
+                    auth = await self.authenticate(
+                        email=email,
+                        password=password,
+                        region_or_country=region_or_country or "1",
+                        timezone=timezone,
+                    )
+                    updated_sess = auth.session_data
+                    cloud_client = self._build_cloud_client(
+                        region_or_country=region_or_country or "1",
+                        timezone=timezone,
+                        sid=updated_sess["sid"],
+                        ecode=updated_sess["ecode"],
+                    )
+                    meta = await cloud_client.device_get(external_id)
+
+                detected_map, sched_enc = self._detect_schema_profile(meta)
+                if updated_conn.get("dp_map") in (None, DEFAULT_DP_MAP):
+                    dp_map = detected_map
+                    updated_conn["dp_map"] = detected_map
+                    updated_conn["schedules_encoding"] = sched_enc
+
+                cloud_dps = meta.get("dps") if isinstance(meta.get("dps"), dict) else {}
+                raw_sched = cloud_dps.get(str(dp_map["schedules"]))
+            except ProviderError as exc:
+                _LOGGER.warning("Cloud DP schedule fallback failed for %s: %s", external_id, exc)
+                raw_sched = updated_conn.get("cached_schedules_raw")
+
+        if isinstance(raw_sched, str):
+            updated_conn["cached_schedules_raw"] = raw_sched
+
+        slots = decode(raw_sched) if isinstance(raw_sched, str) else []
         normalized = [
             NormalizedScheduleSlot(
                 external_slot_id=str(idx),
@@ -446,7 +598,7 @@ class PetLibroLiteAdapter(ProviderAdapter):
             )
             for idx, slot in enumerate(slots)
         ]
-        return normalized, dict(connection_meta), dict(session_data)
+        return normalized, updated_conn, updated_sess
 
     async def sync_schedules(
         self,
@@ -461,7 +613,16 @@ class PetLibroLiteAdapter(ProviderAdapter):
         session_data: dict[str, Any],
     ) -> tuple[list[NormalizedScheduleSlot], dict[str, Any], dict[str, Any]]:
         lan = self._get_lan_client(external_id, connection_meta)
-        dp_map = self.resolve_dp_map(connection_meta)
+        dps_snapshot: dict[str, Any] = {}
+        try:
+            dps_snapshot = await lan.status()
+        except ProviderError:
+            pass
+        dp_map = self.resolve_dp_map(connection_meta, dps_snapshot)
+        updated_conn = dict(connection_meta)
+        if dp_map == PLAF103_DP_MAP and updated_conn.get("dp_map") != PLAF103_DP_MAP:
+            updated_conn["dp_map"] = dict(PLAF103_DP_MAP)
+            updated_conn["schedules_encoding"] = "base64"
 
         tuya_slots: list[ScheduleSlot] = []
         for slot in slots:
@@ -479,8 +640,13 @@ class PetLibroLiteAdapter(ProviderAdapter):
                 )
             )
 
-        hex_payload = encode(tuya_slots)
-        await lan.set_dp(dp_map["schedules"], hex_payload)
+        use_base64 = (
+            updated_conn.get("schedules_encoding") == "base64"
+            or dp_map["schedules"] == 1
+        )
+        wire_payload = encode_base64(tuya_slots) if use_base64 else encode(tuya_slots)
+        await lan.set_dp(dp_map["schedules"], wire_payload)
+        updated_conn["cached_schedules_raw"] = wire_payload
         await asyncio.sleep(0.3)
         await lan.status()
 
@@ -497,7 +663,7 @@ class PetLibroLiteAdapter(ProviderAdapter):
             )
             for idx, (orig, ts) in enumerate(zip(slots, tuya_slots))
         ]
-        return synced, dict(connection_meta), dict(session_data)
+        return synced, updated_conn, dict(session_data)
 
     async def manual_feed(
         self,
@@ -516,7 +682,12 @@ class PetLibroLiteAdapter(ProviderAdapter):
         if not 1 <= amount <= 50:
             raise ProviderError("Portions must be between 1 and 50 for PetLibro Lite feeder.")
         lan = self._get_lan_client(external_id, connection_meta)
-        dp_map = self.resolve_dp_map(connection_meta)
+        dps_snapshot: dict[str, Any] = {}
+        try:
+            dps_snapshot = await lan.status()
+        except ProviderError:
+            pass
+        dp_map = self.resolve_dp_map(connection_meta, dps_snapshot)
         await lan.set_dp(dp_map["feed_portions"], amount)
         return dict(session_data)
 

@@ -13,6 +13,7 @@ from app.providers.petlibro_lite.schedule_codec import (
     compute_next_feed,
     decode,
     encode,
+    encode_base64,
 )
 
 
@@ -62,3 +63,23 @@ def test_compute_next_feed_respects_enabled_and_day_rollover() -> None:
     assert idx == 2
     assert chosen.portions == 1
     assert when == datetime(2026, 11, 30, 7, 15, tzinfo=tz)
+
+
+def test_plaf103_base64_dp1_decode_and_encode() -> None:
+    # Live PLAF103 DP 1 vector: Sat/Sun 07:00 1p enabled + Mon-Fri 12:00 1p enabled
+    slots = decode("AwcAAQF8DAABAQ==")
+    assert len(slots) == 2
+    assert slots[0].time_str == "07:00"
+    assert slots[0].days == ["sat", "sun"]
+    assert slots[0].portions == 1
+    assert slots[0].enabled is True
+
+    assert slots[1].time_str == "12:00"
+    assert slots[1].days == ["mon", "tue", "wed", "thu", "fri"]
+    assert slots[1].portions == 1
+    assert slots[1].enabled is True
+
+    assert encode_base64(slots) == "AwcAAQF8DAABAQ=="
+    assert decode("AA==") == []
+    assert encode_base64([]) == "AA=="
+

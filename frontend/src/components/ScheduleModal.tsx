@@ -109,8 +109,8 @@ export function ScheduleModal({
     if (!selectedDevice) return;
     setLocalError(null);
 
-    if (!isWet && days.length === 0) {
-      setLocalError("Select at least one weekday for dry feeder schedules.");
+    if (days.length === 0) {
+      setLocalError("Select at least one weekday for this meal schedule.");
       return;
     }
     if (isWet && startTime >= endTime) {
@@ -127,7 +127,7 @@ export function ScheduleModal({
             enabled,
             start_time: startTime,
             end_time: endTime,
-            days: ALL_DAYS.map((d) => d.id),
+            days,
             portions: null,
             plate,
           }
@@ -320,56 +320,61 @@ export function ScheduleModal({
                   />
                 </div>
               </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-slate-300">Repeat Days</label>
-                  <div className="flex gap-2 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setDays(ALL_DAYS.map((d) => d.id))}
-                      className="text-amber-400 hover:underline"
-                    >
-                      Every day
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDays(["mon", "tue", "wed", "thu", "fri"])}
-                      className="text-slate-400 hover:text-slate-200"
-                    >
-                      Weekdays
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDays(["sat", "sun"])}
-                      className="text-slate-400 hover:text-slate-200"
-                    >
-                      Weekends
-                    </button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-7 gap-1.5">
-                  {ALL_DAYS.map((d) => {
-                    const active = days.includes(d.id);
-                    return (
-                      <button
-                        key={d.id}
-                        type="button"
-                        onClick={() => toggleDay(d.id)}
-                        className={`rounded-lg border py-2 text-xs font-medium transition ${
-                          active
-                            ? "border-amber-500 bg-amber-500/20 text-amber-200"
-                            : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700"
-                        }`}
-                      >
-                        {d.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
             </>
           )}
+
+          {/* Scheduled Day(s) */}
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-xs font-medium text-slate-300">
+                {isWet ? "Scheduled Day(s)" : "Repeat Days"}
+              </label>
+              <div className="flex gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setDays(ALL_DAYS.map((d) => d.id))}
+                  className={isWet ? "text-sky-400 hover:underline" : "text-amber-400 hover:underline"}
+                >
+                  Every day
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDays(["mon", "tue", "wed", "thu", "fri"])}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  Weekdays
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDays(["sat", "sun"])}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  Weekends
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-7 gap-1.5">
+              {ALL_DAYS.map((d) => {
+                const active = days.includes(d.id);
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => toggleDay(d.id)}
+                    className={`rounded-lg border py-2 text-xs font-medium transition ${
+                      active
+                        ? isWet
+                          ? "border-sky-500 bg-sky-500/20 text-sky-200"
+                          : "border-amber-500 bg-amber-500/20 text-amber-200"
+                        : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700"
+                    }`}
+                  >
+                    {d.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Enabled Checkbox */}
           <label className="flex items-center gap-2.5 pt-1 cursor-pointer select-none">
